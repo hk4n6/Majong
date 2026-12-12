@@ -671,8 +671,10 @@
     }
 
     // ============================================================================
-    // 向聽數與牌型進張數學計算核心（支援標準 4 面子 + 1 眼及七對子）
+    // 向聽數與牌型進張數學計算核心（支援標準 4 面子 + 1 眼、七對子及十三么嚴格驗證）
     // ============================================================================
+
+    const THIRTEEN_ORPHANS_IDS = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
 
     function tilesToCounts(tileIds) {
       const counts = new Array(34).fill(0);
@@ -683,20 +685,129 @@
     }
 
     /**
+     * 嚴格驗證 14 張完成牌型是否符合食糊條件：
+     * 1. 標準牌型：4 副面子（順子或刻子）+ 1 對眼（將牌）
+     * 2. 七對子（無副露）：必須為 7 種不同牌面，每種剛好 2 張（嚴格杜絕 3 張同牌誤判）
+     * 3. 十三么（無副露）：集齊 13 種么九及字牌，外加其中任意一張作眼
+     */
+    function checkWin(concealedTiles, numExposedMelds = 0) {
+      const expectedConcealedCount = 14 - numExposedMelds * 3;
+      if (concealedTiles.length !== expectedConcealedCount) return false;
+
+      const counts = tilesToCounts(concealedTiles);
+
+      // 1. 檢查無副露特殊牌型（七對子、十三么）
+      if (numExposedMelds === 0) {
+        // 七對子：必須剛好 7 種牌且每種數量嚴格等於 2
+        let exactPairs = 0;
+        let allValidPairs = true;
+        for (let i = 0; i < 34; i++) {
+          if (counts[i] === 2) {
+            exactPairs++;
+          } else if (counts[i] !== 0) {
+            allValidPairs = false;
+            break;
+          }
+        }
+        if (allValidPairs && exactPairs === 7) return true;
+
+        // 十三么：13 種么九字牌每種至少 1 張，總共 14 張
+        let orphanKinds = 0;
+        let hasOrphanPair = false;
+        let onlyOrphans = true;
+        for (let i = 0; i < 34; i++) {
+          if (counts[i] > 0) {
+            if (!THIRTEEN_ORPHANS_IDS.includes(i)) {
+              onlyOrphans = false;
+              break;
+            }
+            orphanKinds++;
+            if (counts[i] === 2) hasOrphanPair = true;
+          }
+        }
+        if (onlyOrphans && orphanKinds === 13 && hasOrphanPair) return true;
+      }
+
+      // 2. 檢查標準牌型（枚舉每一種可作「眼」的對子，驗證剩餘牌能否全數拆為順子或刻子）
+      const targetMelds = 4 - numExposedMelds;
+      for (let pairIdx = 0; pairIdx < 34; pairIdx++) {
+        if (counts[pairIdx] >= 2) {
+          counts[pairIdx] -= 2;
+          const canFormAllMelds = solveExactMelds(counts, 0, targetMelds);
+          counts[pairIdx] += 2;
+          if (canFormAllMelds) return true;
+        }
+      }
+
+      return false;
+    }
+
+    function solveExactMelds(counts, idx, meldsNeeded) {
+      while (idx < 34 && counts[idx] === 0) {
+        idx++;
+      }
+      if (idx >= 34) {
+        return meldsNeeded === 0;
+      }
+      if (meldsNeeded <= 0) {
+        return false;
+      }
+
+      // 嘗試拆出刻子（3 張相同）
+      if (counts[idx] >= 3) {
+        counts[idx] -= 3;
+        if (solveExactMelds(counts, idx, meldsNeeded - 1)) {
+          counts[idx] += 3;
+          return true;
+        }
+        counts[idx] += 3;
+      }
+
+      // 嘗試拆出順子（同花色連續 3 張）
+      const isSuit = idx < 27;
+      const suitPos = idx % 9;
+      if (isSuit && suitPos <= 6 && counts[idx + 1] > 0 && counts[idx + 2] > 0) {
+        counts[idx]--;
+        counts[idx + 1]--;
+        counts[idx + 2]--;
+        if (solveExactMelds(counts, idx, meldsNeeded - 1)) {
+          counts[idx]++;
+          counts[idx + 1]++;
+          counts[idx + 2]++;
+          return true;
+        }
+        counts[idx]++;
+        counts[idx + 1]++;
+        counts[idx + 2]++;
+      }
+
+      return false;
+    }
+
+    /**
      * 計算手牌的最小向聽數：
-     * -1 = 已滿足食糊條件（14張完成牌型）
+     * -1 = 已通過 checkWin 嚴格驗證食糊
      *  0 = 叫糊 / 聽牌（只差最後 1 張）
      *  1 = 一聽 / 一進聽（差 1 次有效換牌即可叫糊）
      */
     function calculateShanten(concealedTiles, numExposedMelds = 0) {
+      if (concealedTiles.length === 14 - numExposedMelds * 3) {
+        if (checkWin(concealedTiles, numExposedMelds)) {
+          return -1;
+        }
+      }
+
       const counts = tilesToCounts(concealedTiles);
-      const standardShanten = calcStandardShanten(counts, numExposedMelds);
+      let minShanten = calcStandardShanten(counts, numExposedMelds);
 
       if (numExposedMelds === 0) {
         const sevenPairsShanten = calcSevenPairsShanten(counts);
-        return Math.min(standardShanten, sevenPairsShanten);
+        const thirteenOrphansShanten = calcThirteenOrphansShanten(counts);
+        minShanten = Math.min(minShanten, sevenPairsShanten, thirteenOrphansShanten);
       }
-      return standardShanten;
+
+      // 若未通過 checkWin 嚴格驗證，最低向聽數限制為 0（聽牌），絕不誤判為 -1 食糊
+      return Math.max(0, minShanten);
     }
 
     function calcSevenPairsShanten(counts) {
@@ -707,6 +818,16 @@
         if (counts[i] >= 2) pairs++;
       }
       return 6 - pairs + Math.max(0, 7 - uniqueKinds);
+    }
+
+    function calcThirteenOrphansShanten(counts) {
+      let uniqueOrphans = 0;
+      let hasOrphanPair = false;
+      for (const id of THIRTEEN_ORPHANS_IDS) {
+        if (counts[id] >= 1) uniqueOrphans++;
+        if (counts[id] >= 2) hasOrphanPair = true;
+      }
+      return 13 - uniqueOrphans - (hasOrphanPair ? 1 : 0);
     }
 
     function calcStandardShanten(counts, fixedMelds) {
